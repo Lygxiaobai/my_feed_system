@@ -1,215 +1,207 @@
 # my_feed_system
 
-> 一个面向短视频场景的 Feed 流系统：Go API + 异步 Worker + Vue 3 Web 应用。
+> 独立设计并实现的短视频 Feed 流后端服务，支撑关注流分发、视频详情读取与实时热榜聚合，采用 **Go API 与异步 Worker 双进程解耦**架构，配套 Vue 3 前端与全栈可观测体系。
 
-[![Go](https://img.shields.io/badge/Go-1.25-00ADD8?logo=go)](https://go.dev/)
-[![Vue](https://img.shields.io/badge/Vue-3-42B883?logo=vue.js)](https://vuejs.org/)
-[![Docker Compose](https://img.shields.io/badge/Docker%20Compose-ready-2496ED?logo=docker)](https://docs.docker.com/compose/)
+[![Go](https://img.shields.io/badge/Go-1.25-00ADD8?style=flat-square&logo=go&logoColor=white)](https://go.dev/)
+[![Gin](https://img.shields.io/badge/Gin-1.11-008ECF?style=flat-square&logo=go&logoColor=white)](https://gin-gonic.com/)
+[![MySQL](https://img.shields.io/badge/MySQL-8.4-4479A1?style=flat-square&logo=mysql&logoColor=white)](https://www.mysql.com/)
+[![Redis](https://img.shields.io/badge/Redis-7.4-DC382D?style=flat-square&logo=redis&logoColor=white)](https://redis.io/)
+[![RabbitMQ](https://img.shields.io/badge/RabbitMQ-3.13-FF6600?style=flat-square&logo=rabbitmq&logoColor=white)](https://www.rabbitmq.com/)
+[![Vue](https://img.shields.io/badge/Vue-3-42B883?style=flat-square&logo=vue.js&logoColor=white)](https://vuejs.org/)
+[![Docker Compose](https://img.shields.io/badge/Docker%20Compose-ready-2496ED?style=flat-square&logo=docker&logoColor=white)](https://docs.docker.com/compose/)
 
-## 项目亮点
+---
 
-- 多种 Feed：最新流、关注流、点赞排行和热度排行。
-- 异步写入：RabbitMQ Worker 处理点赞、评论、社交、时间线和热度任务。
-- 一致性设计：Outbox、幂等、消息去重和死信处理降低异步失败风险。
-- 分层缓存：Redis 配合本地缓存加速 Feed、视频详情和热度数据。
-- 可观测性：提供指标和 pprof 入口，便于定位运行时问题。
-- 可复现启动：Docker Compose 一次启动 API、Worker、前端和基础设施。
-
-## 系统结构
+## 系统架构
 
 ```mermaid
 flowchart LR
-    Browser[Browser] --> Frontend[Vue 3 + Nginx]
-    Frontend --> API[Go HTTP API]
-    API --> MySQL[(MySQL)]
-    API --> Redis[(Redis)]
-    API --> Outbox[Outbox]
-    Outbox --> RabbitMQ[(RabbitMQ)]
-    RabbitMQ --> Worker[Go Worker]
+    Client["Web Client (Vue 3)"] --> Nginx["Nginx 反向代理"]
+    Nginx --> API["Go HTTP API (Gin + Ristretto L1)"]
+    Nginx -. 预签名直传 / 媒体读取 .-> Silo["Silo (S3 对象存储)"]
+
+    API --> MySQL[("MySQL 8.4 (业务库 + Outbox)")]
+    API --> Redis[("Redis 7.4 (L2 缓存 / 时间线 / 热榜)")]
+    API --> Silo
+
+    MySQL --> Poller["Outbox Poller (两段式 Claim)"]
+    Poller --> MQ[("RabbitMQ (事件路由 + 死信队列)")]
+    MQ --> Worker["Go Async Worker (写扩散 / 热度 / 转码 / 审核)"]
     Worker --> MySQL
     Worker --> Redis
+    Worker --> Silo
+
+    API -. Metrics / Logs .-> Obs["Prometheus + Loki + Alloy + Grafana"]
+    Worker -. Logs .-> Obs
 ```
 
-API 负责同步请求和公开 HTTP 接口，Worker 独立消费异步任务。两者共享配置和基础设施，但保持进程职责分离。
+- **进程解耦**：API 进程专注低延迟同步请求，Worker 进程专注消费异步事件与重任务（粉丝写扩散、热度投影、媒体转码、内容审核、失效广播），共享配置但独立扩缩容。
+- **配置边界**：敏感凭据全部经环境变量注入，启动阶段对必填项与 `JWT_SECRET` 长度（≥ 32 位）做 fail-fast 校验，仓库不含任何真实密钥。
+
+---
+
+## 核心架构与工程设计
+
+### 1. 关注流推拉结合（三档分级 + 故障兜底）
+- **作者分级策略**：按粉丝量划分为三档（阈值可由 `FEED_FANOUT_PUSH_THRESHOLD` / `FEED_FANOUT_PULL_THRESHOLD` 配置，默认 `5,000` / `100,000`）：
+  - **普通作者**：发布时全量写扩散至粉丝收件箱；
+  - **中 V 作者**：仅向活跃窗口内（默认 `168h`）的活跃粉丝写扩散，冷粉丝上线后按需回源重建；
+  - **大 V 作者**：只写入作者发件箱，由读路径实时拉取合并（限制单次拉取大 V 上限避免读放大）。
+- **完整性与降级**：收件箱未满时直接视为内容完整；收件箱截断或 Redis 故障时整页回退 MySQL `(created_at, id)` 游标分页，保证核心功能不降级。
+- **核心代码**：[`fanout_store.go`](./backend/internal/feed/fanout_store.go) · [`service.go`](./backend/internal/feed/service.go) · [`fanout_worker.go`](./backend/internal/worker/fanout_worker.go)（测试：[`following_fanout_test.go`](./backend/internal/feed/following_fanout_test.go)、[`service_fallback_test.go`](./backend/internal/feed/service_fallback_test.go)）
+
+### 2. 异步链路最终一致性（Outbox + 幂等消费 + 死信留证）
+- **可靠投递**：业务状态变更与 `Outbox` 事件在同一数据库事务内落库；独立 Poller 基于 `lease_token` 执行两段式 claim，并配合锁超时接管与指数退避补投至 RabbitMQ，避免双写不一致与消息丢失。
+- **幂等与死信**：消费端基于 `(consumer_group, event_id)` 唯一索引去重；消费失败 `nack` 进入死信队列，由专门的死信消费者按 `body_sha256` 去重落库留证，便于异常排查与重放。
+- **核心代码**：[`poller.go`](./backend/internal/outbox/poller.go) · [`repo.go`](./backend/internal/outbox/repo.go) · [`consumer.go`](./backend/internal/mq/consumer.go) · [`processed_message.go`](./backend/internal/mq/processed_message.go) · [`dead_letter_consumer.go`](./backend/internal/mq/dead_letter_consumer.go)
+
+### 3. 视频详情三级缓存（防穿透 / 击穿 / 雪崩）
+- **多级缓存链路**：`Ristretto L1（进程内）` → `Redis L2` → `MySQL` 回源，数据变更经 MQ 失效消费者广播同步淘汰缓存。
+- **三大并发防护**：
+  - **防击穿**：同视频 ID 并发回源通过 `singleflight` 合并为单次 DB 查询，并打点记录复用次数量化效果；
+  - **防穿透**：空结果写入短 TTL 负缓存，拦截无效 ID 穿透；
+  - **防雪崩**：缓存过期时间统一叠加 `±20%` 随机抖动，打散集中失效峰值。
+- **核心代码**：[`detail_cache.go`](./backend/internal/video/detail_cache.go) · [`local_detail_cache.go`](./backend/internal/video/local_detail_cache.go) · [`invalidation_consumer.go`](./backend/internal/video/invalidation_consumer.go) · [`jitter.go`](./backend/internal/cachex/jitter.go)
+
+### 4. 热榜滚动窗口（分钟桶聚合 + 原子去重 + 稳定翻页）
+- **原子计分去重**：热度事件写入通过 Redis **Lua 脚本**（`SET NX + ZINCRBY`）保证同一事件在窗口内仅统计一次。
+- **滑动窗口与稳定翻页**：事件按分钟桶累计，聚合成 60 桶 `ZUNIONSTORE` 快照（对齐 10 秒边界复用快照，降低高频查询开销）；分页采用 `as_of + offset` 快照锚点，避免榜单实时滚动引发的翻页重复与漏项。
+- **核心代码**：[`service.go`](./backend/internal/popularity/service.go) · [`projection_poller.go`](./backend/internal/popularity/projection_poller.go) · [`popularity_worker.go`](./backend/internal/worker/popularity_worker.go)（测试：[`service_test.go`](./backend/internal/popularity/service_test.go)）
+
+---
 
 ## 功能范围
 
-| 模块 | 能力 |
+| 模块 | 核心能力 |
 | --- | --- |
-| 账号 | 注册、登录、登出、改名、改密、资料查询 |
-| 视频 | 上传、发布、详情、作者视频、点赞视频 |
-| Feed | 最新流、关注流、点赞排行、热度排行、游标分页 |
-| 互动 | 点赞、取消点赞、评论、回复、删除、关注、取关 |
-| 工程能力 | Redis 缓存、RabbitMQ Worker、Outbox、幂等、限流、指标、pprof |
+| **账号与认证** | 注册、登录、登出、改名改密、邮箱验证码、Passkey（WebAuthn）、JWT 鉴权 |
+| **视频与媒体** | Silo（S3 兼容）预签名分片直传、媒体探测与异步转码、视频生命周期与可见性管理、内容审核 |
+| **Feed 与推荐** | 最新流、关注流（推拉结合）、点赞排行、60 分钟热榜、冷启动 / MMR 推荐混排、游标分页 |
+| **社交互动** | 点赞、评论与回复、弹幕、私信、关注/取关、消息通知（`@mention`）、举报治理 |
+| **工程与治理** | 路由限流 + 全局天花板与异常流量处罚箱、Outbox + 死信留证、Prometheus / Loki / Grafana / `pprof` |
 
-## 快速启动
+---
+
+## 仓库结构
+
+```text
+my_feed_system/
+├── backend/                     # Go API (cmd/main.go)、异步 Worker (cmd/worker) 与核心业务模块
+│   ├── cmd/                     # API 与 Worker 双进程入口
+│   ├── configs/                 # 本地与容器配置模板（环境变量占位符注入）
+│   └── internal/                # feed / outbox / mq / video / popularity / worker / middleware 等模块
+├── frontend/                    # Vue 3 + TypeScript + Vite 前端应用
+├── monitoring/                  # Prometheus、Loki、Grafana Alloy 配置与预置仪表盘
+├── nginx/                       # 反向代理与开发辅助配置
+├── docker-compose.yaml          # 全栈服务、对象存储与监控栈编排
+└── my_feed_system系统设计说明.md # 完整系统设计文档
+```
+
+---
+
+## 快速启动（Docker Compose）
 
 ### 环境要求
+- Docker Engine / Docker Desktop
+- Docker Compose v2
 
-- Docker Desktop 或 Docker Engine
-- Docker Compose
-
-### Compose 启动
+### 一键启动
 
 ```bash
-git clone git@github.com:Lygxiaobai/my_feed_system.git
+git clone https://github.com/Lygxiaobai/my_feed_system.git
 cd my_feed_system
 
-# 准备凭据：仓库中不含任何真实密钥，必须先生成
 cp .env.example .env
-# 编辑 .env 填入 MYSQL_ROOT_PASSWORD / RABBITMQ_PASSWORD / JWT_SECRET
-# JWT_SECRET 至少 32 位，可用下面命令生成：
-#   openssl rand -base64 48
-
+# 编辑 .env，补齐必填环境变量（见下表）
 docker compose up -d --build
 ```
 
-启动后访问：
+**必填环境变量**（缺省会在启动阶段直接报错并列出缺失项）：
+
+| 变量 | 说明 |
+| --- | --- |
+| `MYSQL_ROOT_PASSWORD` | MySQL root 密码 |
+| `RABBITMQ_PASSWORD` | RabbitMQ 默认账号 `admin` 的密码 |
+| `JWT_SECRET` | JWT 签名密钥（至少 32 位，可用 `openssl rand -base64 48` 生成） |
+| `GRAFANA_PASSWORD` | Grafana 管理员密码（账号默认 `GRAFANA_USER=admin`） |
+| `SILO_ROOT_USER` / `SILO_ROOT_PASSWORD` | Silo 对象存储管理凭据 |
+| `SILO_ACCESS_KEY` / `SILO_SECRET_KEY` | 后端访问对象存储的 S3 Access / Secret Key |
+
+**启动后默认入口**：
 
 | 服务 | 地址 |
 | --- | --- |
 | Web 前端 | <http://localhost:5173> |
 | API 健康检查 | <http://localhost:8080/ping> |
 | RabbitMQ 管理台 | <http://localhost:15672> |
+| Grafana 监控面板（仅绑定 `127.0.0.1`） | <http://127.0.0.1:3000> |
 
-所有凭据均通过环境变量注入，仓库内不存放任何真实密钥。缺少必需变量时，服务会在启动阶段直接失败并一次性列出缺失项，不会以空密码或空密钥静默启动。
-
-停止服务：
+停止与清理：
 
 ```bash
+# 仅停止容器
 docker compose down
-```
 
-同时删除本地数据卷：
-
-```bash
+# 连同 MySQL / Redis / RabbitMQ / Silo / 监控数据卷一并清理（谨慎执行）
 docker compose down -v
 ```
 
-> `down -v` 会删除 MySQL、Redis、RabbitMQ 和上传文件的本地持久化数据，请确认后再执行。
+---
 
-## 本地开发
+## 本地开发与验证
 
-### 首次准备
+1. 准备后端环境变量：
 
-后端启动时会读取工作目录下的 `.env` 补齐环境变量，该文件已被 `.gitignore` 排除：
-
-```powershell
-cd .\backend
-copy .env.example .env
+```bash
+cd backend
+cp .env.example .env
+# 填写本地 MYSQL_PASSWORD / RABBITMQ_PASSWORD / JWT_SECRET（至少 32 位）
 ```
 
-编辑 `backend/.env`，至少填写三项：
+2. 分别启动 API、Worker 与前端：
 
-| 变量 | 说明 |
-| --- | --- |
-| `MYSQL_PASSWORD` | 本地 MySQL 的 root 密码 |
-| `RABBITMQ_PASSWORD` | 本地 RabbitMQ 密码，默认安装通常是 `guest` |
-| `JWT_SECRET` | JWT 签名密钥，至少 32 位，用 `openssl rand -base64 48` 生成 |
+```bash
+# 终端 1：后端 API（默认 127.0.0.1:8081）
+cd backend && go run ./cmd
 
-其余配置项都有默认值，不设置即可。已存在的环境变量优先于 `.env`，便于临时覆盖：
+# 终端 2：异步 Worker
+cd backend && go run ./cmd/worker
 
-```powershell
-$env:LOG_LEVEL = "debug"; go run ./cmd
+# 终端 3：前端开发服务器（默认 127.0.0.1:5173，代理规则见 frontend/vite.config.ts）
+cd frontend && npm install && npm run dev
 ```
 
-漏填时启动会直接失败并指明缺什么，不会带着空密钥跑起来：
+3. 运行测试与构建检查：
 
-```
-启动失败: 配置缺少必需的环境变量: MYSQL_PASSWORD, JWT_SECRET（本地开发可复制 backend/.env.example 为 backend/.env 并填写）
-```
+```bash
+# 后端单元测试
+cd backend && go test ./...
 
-### 后端 API
-
-```powershell
-cd .\backend
-go run ./cmd
+# 前端类型检查与生产构建
+cd frontend && npm run build
 ```
 
-### 异步 Worker
-
-```powershell
-cd .\backend
-go run ./cmd/worker
-```
-
-### 前端
-
-```powershell
-cd .\frontend
-npm install
-npm run dev
-```
-
-前端开发服务器默认运行在 `127.0.0.1:5173`，通过 Vite 代理访问本地 API。后端默认开发端口为 `127.0.0.1:8081`，代理规则见 [`frontend/vite.config.ts`](./frontend/vite.config.ts)。
+---
 
 ## 可观测性
 
-Compose 会一并启动 Prometheus、Loki、Grafana Alloy 和 Grafana。四者**只监听 `127.0.0.1`**，不对外开放端口，通过 SSH 隧道访问：
+Compose 默认拉起 **Prometheus + Loki + Grafana Alloy + Grafana**，且全部仅监听 `127.0.0.1`（远端服务器部署时通过 `ssh -L 3000:127.0.0.1:3000 <server>` 隧道访问），数据源与「Feed 系统总览」/「流量治理」仪表盘自动装配。
 
-```bash
-ssh -L 3000:127.0.0.1:3000 <your-server>
-# 然后浏览器打开 http://localhost:3000
-```
-
-登录账号来自 `.env` 的 `GRAFANA_USER` / `GRAFANA_PASSWORD`。数据源与「Feed 系统总览」仪表盘会自动装配，无需手工配置。
-
-| 组件 | 作用 | 保留期 |
+| 组件 | 职责 | 保留策略 |
 | --- | --- | --- |
-| Prometheus | 抓取 API 的 RED 指标与缓存指标 | 15 天 / 2 GB |
-| Loki | 汇总全部容器日志，按 `service`、`level` 建索引 | 7 天 |
-| Grafana Alloy | 从 Docker socket 采集日志推送到 Loki | — |
-| Grafana | 仪表盘与日志检索 | — |
+| **Prometheus** | 采集 API RED 指标、限流指标与三级缓存 / `singleflight` 命中指标 | 15 天 / 2 GB |
+| **Loki** | 汇总容器 JSON 日志，按 `service`、`level` 索引 | 7 天 |
+| **Grafana Alloy** | 只读挂载 Docker socket 采集日志（替代已 EOL 的 Promtail），保留 `docker logs` 可用性 | — |
+| **Grafana** | 指标可视化与 LogQL 日志排障 | — |
 
-采集端用 Alloy 而非 Promtail：后者已于 2026-03-02 EOL。日志经 Docker socket 读取，不替换 logging driver，因此 `docker logs` 仍可正常使用。
+常用排障查询：
+- **按 `requestId` 追踪全链路**：`{service=~"backend|worker"} |= "<requestId>"`
+- **筛选告警与错误日志**：`{service=~"backend|worker", level=~"ERROR|WARN"}`
 
-排查线上问题的常用入口：
+---
 
-- **按请求追踪**：拿用户报错里的 `requestId`，在 Grafana 的 Loki 面板执行
-  `{service=~"backend|worker"} |= "<requestId>"`
-- **只看错误**：`{service=~"backend|worker", level=~"ERROR|WARN"}`
-- **产品埋点**：运维页 Grafana「产品埋点」一节按事件名统计；明细查询
-  `{service="backend"} |= "product_event" | json | msg="product_event"`，
-  再按 `event`、`visitor_id`、`account_id` 过滤。不要把 `visitor_id` 做成指标标签。
-- **不开 Grafana 时**：`docker logs my-feed-system-backend 2>&1 | grep '"level":"ERROR"'`
+## 延伸文档
 
-## 配置与部署边界
-
-- Compose 使用 [`backend/configs/config.docker.yaml`](./backend/configs/config.docker.yaml) 作为容器配置模板。
-- 本地手动运行使用 [`backend/configs/config.yaml`](./backend/configs/config.yaml)。
-- 两份配置中的敏感项一律写成 `${VAR}` 占位符，非敏感项写成 `${VAR:-默认值}`，仓库内不出现任何真实凭据。
-- `${VAR}` 为必填：未设置时启动失败并一次性列出全部缺失变量，不会静默展开成空值。
-- `jwt.secret` 在启动时校验长度（至少 32 位），阻止弱密钥进入运行环境。
-- 取值优先级：进程环境变量 > `.env` 文件 > 配置文件中的默认值。
-- Cloudflare、域名和外部反向代理属于部署环境配置，不属于本项目代码契约。
-
-## 项目文档
-
-- [`AGENTS.md`](./AGENTS.md)：Agent 开发流程和项目级约束。
-- [`.spec/`](./.spec/)：业务行为、架构边界和验证场景。
-- [`my_feed_system系统设计说明.md`](./my_feed_system系统设计说明.md)：系统设计说明。
-- [`docker-compose.yaml`](./docker-compose.yaml)：本地 Compose 启动编排。
-
-## 仓库结构
-
-```text
-backend/      Go API、Worker 和业务模块
-frontend/     Vue 3 + Vite Web 应用
-nginx/        本地代理和开发辅助脚本
-.spec/        行为与架构契约
-AGENTS.md     Agent 工作规则
-```
-
-## 验证
-
-```bash
-# 前端类型检查与生产构建
-cd frontend
-npm run build
-
-# 后端测试
-cd ../backend
-go test ./...
-```
-
-项目的行为场景和架构约束以 [`.spec/`](./.spec/) 为准；实现变更后应同步检查对应的 `spec.md` 和 `eval.md`。
+- [系统设计说明](./my_feed_system系统设计说明.md)
+- [Docker Compose 编排文件](./docker-compose.yaml)
+- [后端配置模板（容器 / 本地）](./backend/configs/config.docker.yaml) · [`config.yaml`](./backend/configs/config.yaml)
